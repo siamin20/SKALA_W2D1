@@ -169,7 +169,7 @@ def build_dataframe(weather, country, ip):
 
 # -----------------------------
 # 5) CSV/Parquet 저장 및 성능 비교
-#   timeit 반복 횟수(number)를 통일해 공정 비교
+#   timeit 반복 횟수(number)를 통일해 비교
 # -----------------------------
 def compare_formats(df, n=10):
     """
