@@ -25,6 +25,11 @@
   +) curl로 각각의 api에 대한 응답 형식을 확인하고 작업하였습니다.
   +) Open-Meteo 응답은 시간·기온·강수확률이 각각 별도 배열로 오기 때문에,
    zip으로 같은 인덱스끼리 묶어 시간별 레코드로 재조립하였습니다.
+
+  [2026-07-20 신민서 예외 처리 보강]
+  1) validate_weather : 응답 구조가 예상과 다를 때 KeyError로 중단되지 않도록
+     dict.get() 기반 방어 코드 추가 (수집 0건으로 처리 후 errors 반환)
+  2) main : assert 대신 조건 분기 + logger.error로 변경
 """
 
 import asyncio
@@ -124,8 +129,14 @@ def validate_weather(response):
     입력 형식 : response (api 응답 dict)
     반환 형식 : (valid, errors)
     """ 
-    h = response['hourly']
-    rows = zip(h['time'], h['temperature_2m'], h['precipitation_probability'])
+    h = response.get('hourly')
+    # h 유효성 검증
+    if not h:
+        logger.error('Weather response missing hourly field')
+        return [], [{'row': -1, 'error': 'missing hourly field'}]
+
+    # 배열 중 일부가 누락되어도 중단되지 않도록 기본값을 빈 리스트로 지정
+    rows = zip(h.get('time', []), h.get('temperature_2m', []), h.get('precipitation_probability', []))
     valid, errors = [], []
     for i, (t, temp, p) in enumerate(rows):
         try:
@@ -197,23 +208,26 @@ def main():
     # 1) 3개 API 비동기 수집
     results = asyncio.run(fetch_all(URLS))
     for name, res in results.items():
-        assert res is not None and not isinstance(res, Exception), f'{name} fetch failed'
-
+        if res is None or isinstance(res, Exception):
+            logger.error(f'Pipeline aborted: {name} fetch failed')
+            return
+ 
     # 2) 스키마 검증
     weather, w_errors = validate_weather(results['weather'])
     country = validate_single(CountryInfo, results['Countries'], 'Countries')
     ip = validate_single(IpInfo, results['ip-api'], 'ip-api')
     logger.info(f'Weather validated: {len(weather)} / errors: {len(w_errors)}')
-    assert country is not None and ip is not None, 'validation failed'
-
+    if country is None or ip is None:
+        logger.error('Pipeline aborted: metadata validation failed')
+        return
+ 
     # 3) 데이터 결합
     df = build_dataframe(weather, country, ip)
     logger.info(f'DataFrame built: {df.shape[0]} rows x {df.shape[1]} cols')
     print(df.head()) # 터미널에서 데이터프레임 확인
-
+ 
     # 4) CSV/Parquet 저장 및 성능 비교
     compare_formats(df)
-
 
 if __name__ == '__main__':
     main()
