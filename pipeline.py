@@ -46,6 +46,10 @@ URLS = {
     'ip-api': 'http://ip-api.com/json/8.8.8.8'
 }
 
+# 출력 경로
+DATA_DIR = Path('data')
+CSV_PATH = DATA_DIR / 'collected.csv'
+PARQUET_PATH = DATA_DIR / 'collected.parquet'
 
 # -----------------------------
 # 1) 비동기 수집(asyncio + httpx) 
@@ -144,9 +148,51 @@ def validate_single(model, response, name):
         logger.error(f'Validation failed: {name} - {e}')
         return None
 
+# -----------------------------
+# 4) 데이터 결합
+#   Open-Meteo + Countries.dev + ip-api를 결합하여 하나의 데이터로 저장 (CSV, Parquet)
+# -----------------------------
+def build_dataframe(weather, country, ip):
+    """
+    입력 형식 : weather(WeatherHour), country(CountryInfo), ip(IpInfo)
+    반환 형식 : 시간별 날씨에 국가/IP 정보를 결합한 DataFrame
+    """
+    df = pd.DataFrame([w.model_dump() for w in weather])
+    df['country'] = country.name
+    df['capital'] = country.capital
+    df['region'] = country.region
+    df['population'] = country.population
+    df['area'] = country.area
+    df['ip_city'] = ip.city
+    df['isp'] = ip.isp
+    return df
+
+# -----------------------------
+# 5) CSV/Parquet 저장 및 성능 비교
+#   timeit 반복 횟수(number)를 통일해 공정 비교
+# -----------------------------
+def compare_formats(df, n=10):
+    """
+    입력 형식 : df(저장할 DataFrame), n(timeit 반복 횟수)
+    반환 형식 : 없음 (측정 결과 로그 출력)
+    """
+    DATA_DIR.mkdir(exist_ok=True)
+
+    csv_write = timeit.timeit(lambda: df.to_csv(CSV_PATH, index=False), number=n) / n
+    pq_write = timeit.timeit(lambda: df.to_parquet(PARQUET_PATH, index=False), number=n) / n
+    csv_read = timeit.timeit(lambda: pd.read_csv(CSV_PATH), number=n) / n
+    pq_read = timeit.timeit(lambda: pd.read_parquet(PARQUET_PATH), number=n) / n
+
+    logger.info(f'Format comparison (rows={len(df)}, repeat={n})')
+    logger.info(f'CSV     | write {csv_write * 1000:.2f}ms | read {csv_read * 1000:.2f}ms '
+                f'| size {CSV_PATH.stat().st_size:,} bytes')
+    logger.info(f'Parquet | write {pq_write * 1000:.2f}ms | read {pq_read * 1000:.2f}ms '
+                f'| size {PARQUET_PATH.stat().st_size:,} bytes')
 
 
-# ai 생성 테스트 코드
+# -----------------------------
+# 메인 실행
+# -----------------------------
 def main():
     # 1) 3개 API 비동기 수집
     results = asyncio.run(fetch_all(URLS))
@@ -157,14 +203,17 @@ def main():
     weather, w_errors = validate_weather(results['weather'])
     country = validate_single(CountryInfo, results['Countries'], 'Countries')
     ip = validate_single(IpInfo, results['ip-api'], 'ip-api')
-
     logger.info(f'Weather validated: {len(weather)} / errors: {len(w_errors)}')
     assert country is not None and ip is not None, 'validation failed'
 
-    # 확인용 (블록 5 작성 후 삭제)
-    print(weather[0].model_dump())
-    print(country.model_dump())
-    print(ip.model_dump())
+    # 3) 데이터 결합
+    df = build_dataframe(weather, country, ip)
+    logger.info(f'DataFrame built: {df.shape[0]} rows x {df.shape[1]} cols')
+    print(df.head()) # 터미널에서 데이터프레임 확인
+
+    # 4) CSV/Parquet 저장 및 성능 비교
+    compare_formats(df)
+
 
 if __name__ == '__main__':
     main()
