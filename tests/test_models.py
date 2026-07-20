@@ -72,7 +72,7 @@ def test_empty_string_rejected():
 # 4) 필요 필드만 추출
 # -----------------------------
 def test_extra_fields_ignored():
-    """모델에 정의되지 않은 응답 필드는 무시된다"""
+    """모델에 정의되지 않은 응답 필드는 무시됨"""
     raw = {'query': '8.8.8.8', 'country': 'United States', 'city': 'Ashburn',
            'lat': 39.03, 'lon': -77.5, 'isp': 'Google LLC',
            'status': 'success', 'zip': '20149', 'as': 'AS15169'}
