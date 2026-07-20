@@ -3,7 +3,7 @@
 작성자 : 신민서
 소속 : 광주 4반
 파일명 : pipeline.py
-작성목적 : 실무형 수집·검증·품질 파이프라인 구축
+작성목적 : 수집·검증·품질 파이프라인 구축
 작성일 : 2026-07-20
 파일 구성
   1) 사용 API - Open-Meteo(서울 3일 시간대별 기온·강수확률),
@@ -16,12 +16,13 @@
   1) 비동기 수집 : asyncio + httpx로 3개 API를 asyncio.gather()로 동시 수집
      (HTTP 오류 시 logger.error, 응답 정상 여부 확인)
   2) 스키마 검증 : 수집 JSON에서 필요 필드만 추출해 Pydantic v2 모델로
-     타입·범위 검증 (WeatherRecord / CountryInfo / IpInfo)
+     타입·범위 검증 (WeatherHour / CountryInfo / IpInfo)
   3) 데이터 결합 : 시간대별 날씨 72건에 국가·IP 메타데이터를 컬럼으로 결합
   4) 저장 및 성능 비교 : CSV·Parquet 두 형식으로 저장 후
      읽기/쓰기 시간과 파일 크기 비교
   5) 품질 관리 : pytest로 스키마 검증 테스트, ruff로 코드 스타일 검사
   
+  +) curl로 각각의 api에 대한 응답 형식을 확인하고 작업하였습니다.
   +) Open-Meteo 응답은 시간·기온·강수확률이 각각 별도 배열로 오기 때문에,
    zip으로 같은 인덱스끼리 묶어 시간별 레코드로 재조립하였습니다.
 """
@@ -67,15 +68,103 @@ async def fetch_all(urls):
         results = await asyncio.gather(*tasks, return_exceptions=True)
     return dict(zip(urls.keys(), results))
 
+# -----------------------------
+# 2) Pydantic v2 모델 정의 (타입, 범위 검증)
+#   WeatherHour : 시간별 기온/강수확률
+#   CountryInfo : 국가 기본 정보
+#   IpInfo : ip 주소 기반 지역 정보
+# ------------------------------
+class WeatherHour(BaseModel):
+    """
+    Open-Meteo 응답 구조
+    {"hourly": {"time": ["2026-07-20T00:00", ...72개],
+                "temperature_2m": [23.2, ...72개],
+                "precipitation_probability": [6, ...72개]}}
+    """
+    time: str = Field(min_length=1)
+    temperature: float = Field(ge=-90, le=60)   # 온도 -90도 ~ 60도 
+    precip_prob: int = Field(ge=0, le=100)      # 강수 확률 : 0% ~ 100%
+
+class CountryInfo(BaseModel):
+    """
+    Countries.dev 응답 구조
+    {"name": "Korea (Republic of)", "capital": "Seoul", "region": "Asia",
+     "population": 51780579, "area": 100210, "populationDensity": 516.72, ...}
+    """
+    name: str = Field(min_length=1)
+    capital: str = Field(min_length=1)
+    region: str = Field(min_length=1)
+    population: int = Field(gt=0)   # 인구 0, 면적 0인 나라를 이상치로 제약
+    area: float = Field(gt=0)
+
+class IpInfo(BaseModel):
+    """
+    ip-api 응답 구조
+    {"query": "8.8.8.8", "country": "United States", "city": "Ashburn",
+     "lat": 39.03, "lon": -77.5, "isp": "Google LLC", ...}
+    """
+    query: str = Field(min_length=1)
+    country: str = Field(min_length=1)
+    city: str = Field(min_length=1)
+    lat: float = Field(ge=-90, le=90)   # 위도
+    lon: float = Field(ge=-180, le=180) # 경도
+    isp: str = Field(min_length=1)
+
+# -----------------------------
+# 3) 스키마 검증
+#   validate_weather : 배열을 시간별 레코드 형태로 조작하기 위해, zip으로 재조립 후 검증 (valid/errors)
+#   validate_single : 단일 레코드에 대한 응답 검증 (Countries, ip-api)
+# -----------------------------
+def validate_weather(response):
+    """
+    입력 형식 : response (api 응답 dict)
+    반환 형식 : (valid, errors)
+    """ 
+    h = response['hourly']
+    rows = zip(h['time'], h['temperature_2m'], h['precipitation_probability'])
+    valid, errors = [], []
+    for i, (t, temp, p) in enumerate(rows):
+        try:
+            valid.append(WeatherHour(time=t, temperature=temp, precip_prob=p))
+        except ValidationError as e:
+            logger.warning(f'Weather validation failed at row {i}: {e}')
+            errors.append({'row': i, 'error': str(e)})
+    return valid, errors
+            
+def validate_single(model, response, name):
+    """
+    입력 형식 : model(Pydantic 모델 클래스), response(api 응답 dict), name(api 이름)
+    반환 형식 : 성공 시 모델 객체, 실패 시 None
+    """
+    try:
+        record = model(**response)
+        logger.info(f'Validation success: {name}')
+        return record
+    except ValidationError as e:
+        logger.error(f'Validation failed: {name} - {e}')
+        return None
 
 
 
-# 임시 main
+# ai 생성 테스트 코드
 def main():
+    # 1) 3개 API 비동기 수집
     results = asyncio.run(fetch_all(URLS))
     for name, res in results.items():
-        print(name, type(res))
+        assert res is not None and not isinstance(res, Exception), f'{name} fetch failed'
 
+    # 2) 스키마 검증
+    weather, w_errors = validate_weather(results['weather'])
+    country = validate_single(CountryInfo, results['Countries'], 'Countries')
+    ip = validate_single(IpInfo, results['ip-api'], 'ip-api')
+
+    logger.info(f'Weather validated: {len(weather)} / errors: {len(w_errors)}')
+    assert country is not None and ip is not None, 'validation failed'
+
+    # 확인용 (블록 5 작성 후 삭제)
+    print(weather[0].model_dump())
+    print(country.model_dump())
+    print(ip.model_dump())
 
 if __name__ == '__main__':
     main()
